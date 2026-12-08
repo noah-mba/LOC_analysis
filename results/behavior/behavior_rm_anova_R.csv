@@ -1,0 +1,7 @@
+measure,n,Effect,df,MSE,F,pes,p.value
+Cue recognition (hit rate),25,schema,"1, 24",0.03,2.91,.108,.101
+Cue recognition (hit rate),25,perceptual,"1, 24",0.02,0.02,<.001,.882
+Cue recognition (hit rate),25,schema:perceptual,"1, 24",0.01,0.26,.011,.613
+Ending recognition (4-AFC),25,schema,"1, 24",0.02,5.88 *,.197,.023
+Ending recognition (4-AFC),25,perceptual,"1, 24",0.01,3.98 +,.142,.057
+Ending recognition (4-AFC),25,schema:perceptual,"1, 24",0.02,0.25,.010,.619
