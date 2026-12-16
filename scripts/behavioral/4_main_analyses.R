@@ -45,10 +45,6 @@ dir.create(fig_dir, recursive = TRUE, showWarnings = FALSE)
 
 # Analysis settings
 ALPHA       <- 0.05            
-# Hautus (1995) log-linear correction: (k + 0.5) / (n + 1)
-#   "extreme_only": only rates of exactly 0 or 1 are corrected (literal reading
-#                   of the pre-registration: "when Hits and FA reach floor or ceiling")
-DPRIME_CORRECTION <- "extreme_only"
 
 # Load files
 excluded <- fromJSON(exclusions_file)$behavioral_exclusions
@@ -108,29 +104,26 @@ stopifnot(!anyNA(old$schema), !anyNA(old$perceptual))
 # Identical to the parent project [https://doi.org/10.17605/OSF.IO/47JV2]:
 # Hits = 'yes' (old) responses to old sequences.
 # False alarms = 'yes' (old) responses to new sequences.
-# Correction for floor/ceiling rates following Hautus (1995).
 #
-# d' is computed once per participant across all old and new trials (see
-# deviation note in the header); condition effects use hit rates (below).
+# d' is computed once per participant across all old and new trials
+# It's the z-scored hit rate minus the z-scored FA rate
+# How well can someone tell old and new items apart? And not just always answer old?
+fa <- new %>%
+  group_by(subject) %>%
+  summarise(n_new = n(), n_fa = sum(said_old), .groups = "drop") %>%
+  mutate(fa_rate = n_fa / n_new)
 
-correct_rate <- function(k, n, method = DPRIME_CORRECTION) {
-  raw_rate <- k / n
-  loglin   <- (k + 0.5) / (n + 1)
-  if (method == "all") loglin else if_else(raw_rate %in% c(0, 1), loglin, raw_rate)
-}
-
-fa <- new |>
-  group_by(subject) |>
-  summarise(n_new = n(), n_fa = sum(said_old), .groups = "drop") |>
-  mutate(fa_rate = n_fa / n_new, fa_corr = correct_rate(n_fa, n_new))
-
-dprime_overall <- old |>
-  group_by(subject) |>
-  summarise(n_old = n(), n_hit = sum(said_old), .groups = "drop") |>
-  left_join(fa, by = "subject") |>
+dprime_overall <- old %>%
+  group_by(subject) %>%
+  summarise(n_old = n(), n_hit = sum(said_old), .groups = "drop") %>%
+  left_join(fa, by = "subject") %>%
   mutate(hit_rate = n_hit / n_old,
-         hit_corr = correct_rate(n_hit, n_old),
-         dprime   = qnorm(hit_corr) - qnorm(fa_corr))
+         dprime   = qnorm(hit_rate) - qnorm(fa_rate))
+
+# Correction for floor/ceiling rates following Hautus (1995) is omitted
+# since no participant reaches floor or ceiling (as per preregistration).
+# Values for FA & Hits range between .1 and .75.
+
 
 # Manipulation check: overall d' > 0 (one-sided one-sample t-test)
 dprime_test <- t.test(dprime_overall$dprime, mu = 0, alternative = "greater")
@@ -141,19 +134,19 @@ message(sprintf("Overall d': M = %.2f, SD = %.2f, Cohen's d = %.2f",
 write_csv(dprime_overall, file.path(out_dir, "behavior_dprime_overall_R.csv"))
 
 # Cue recognition: hit rate per subject x cell
-hits <- old |>
-  group_by(subject, schema, perceptual) |>
+hits <- old %>%
+  group_by(subject, schema, perceptual) %>%
   summarise(n_old = n(), hit_rate = mean(said_old), .groups = "drop")
 
 # Ending recognition: 4-AFC accuracy per subject x cell
-afc <- old |>
-  group_by(subject, schema, perceptual) |>
-  summarise(afc_acc = mean(afc_acc, na.rm = TRUE),
-            afc_story_acc = mean(afc_story_acc, na.rm = TRUE),
-            afc_sat_acc = mean(afc_sat_acc, na.rm = TRUE),
+afc <- old %>%
+  group_by(subject, schema, perceptual) %>%
+  summarise(afc_acc = mean(afc_acc, na.rm = TRUE), # 1 right narrative & saturation chosen 
+            afc_story_acc = mean(afc_story_acc, na.rm = TRUE), # 1 of 2 right narrative chosen
+            afc_sat_acc = mean(afc_sat_acc, na.rm = TRUE), # 1 of 2 right saturation chosen
             .groups = "drop")
 
-cond <- hits |>
+cond <- hits %>%
   left_join(afc, by = c("subject", "schema", "perceptual"))
 
 write_csv(cond, file.path(out_dir, "behavior_condition_means_R.csv"))
@@ -164,45 +157,74 @@ write_csv(cond, file.path(out_dir, "behavior_condition_means_R.csv"))
 # ending recognition (4-AFC accuracy).
 
 run_anova <- function(dv) {
-  d <- cond |> filter(!is.na(.data[[dv]]))
-  complete <- d |> count(subject) |> filter(n == 4) |> pull(subject)
-  d <- d |> filter(subject %in% complete)
+  # First, we check for completeness (should be okay)
+  d <- cond %>% filter(!is.na(.data[[dv]]))
+  complete <- d %>% count(subject) %>% filter(n == 4) %>% pull(subject) # Vector of subjects that have all 4 condition cells
+  d <- d %>% filter(subject %in% complete)
+  # Second, run the repeated-measures ANOVA
   aov_ez(id = "subject", dv = dv, data = d, within = c("schema", "perceptual"))
 }
 
+# Define the two dependent variables as a named vector
 measures <- c(hit_rate = "Cue recognition (hit rate)", afc_acc = "Ending recognition (4-AFC)")
+# Run the anova function for each measure
+anovas <- map(names(measures), run_anova) %>% set_names(names(measures))
 
-anovas <- map(names(measures), run_anova) |> set_names(names(measures))
+# Function from afex to turn Anova object into a readuble results table
+tab_hit <- nice(anovas$hit_rate, #dv
+                es = "pes", # Effect size: partial eta squared
+                correction = "none") # No sphericity correction
+tab_hit$measure <- "Cue recognition (hit rate)"
 
-anova_table <- imap_dfr(anovas, \(m, dv) {
-  nice(m, es = "pes", correction = "none") |>
-    as_tibble() |>
-    mutate(measure = measures[[dv]], n = length(unique(m$data$long$subject)), .before = 1)
-})
+tab_afc <- nice(anovas$afc_acc, 
+                es = "pes", 
+                correction = "none")
+tab_afc$measure <- "Ending recognition (4-AFC)"
+
+# Create one tidy table from both Anovas
+anova_table <- rbind(tab_hit, tab_afc)
 print(anova_table)
+
 write_csv(anova_table, file.path(out_dir, "behavior_rm_anova_R.csv"))
 
-# Directional check for H1/H2: the F test is two-sided, so report the
-# direction of each main effect (incongruent - congruent) with its CI.
-directional <- imap_dfr(anovas, \(m, dv) {
-  bind_rows(
-    emmeans(m, ~ schema)     |> contrast(list("SI - SC" = c(-1, 1))) |> summary(infer = TRUE) |> as_tibble(),
-    emmeans(m, ~ perceptual) |> contrast(list("PI - PC" = c(-1, 1))) |> summary(infer = TRUE) |> as_tibble()
-  ) |> mutate(measure = measures[[dv]], .before = 1)
-})
+
+# --- Cue recognition (hit rate) ---
+# Main-effect means: SC vs SI (averaged over PC/PI), PC vs PI (averaged over SC/SI)
+means_schema_hit <- emmeans(anovas$hit_rate, ~ schema)
+means_percep_hit <- emmeans(anovas$hit_rate, ~ perceptual)
+
+# Differences incongruent - congruent, with SE, 95% CI, t and p
+diff_schema_hit <- summary(contrast(means_schema_hit, list("SI - SC" = c(-1, 1))), infer = TRUE)
+diff_percep_hit <- summary(contrast(means_percep_hit, list("PI - PC" = c(-1, 1))), infer = TRUE)
+
+# --- Ending recognition (4-AFC) ---
+means_schema_afc <- emmeans(anovas$afc_acc, ~ schema)
+means_percep_afc <- emmeans(anovas$afc_acc, ~ perceptual)
+
+diff_schema_afc <- summary(contrast(means_schema_afc, list("SI - SC" = c(-1, 1))), infer = TRUE)
+diff_percep_afc <- summary(contrast(means_percep_afc, list("PI - PC" = c(-1, 1))), infer = TRUE)
+
+# --- Combine into one table ---
+diff_schema_hit$measure <- "Cue recognition (hit rate)"
+diff_percep_hit$measure <- "Cue recognition (hit rate)"
+diff_schema_afc$measure <- "Ending recognition (4-AFC)"
+diff_percep_afc$measure <- "Ending recognition (4-AFC)"
+
+directional <- rbind(diff_schema_hit, diff_percep_hit, diff_schema_afc, diff_percep_afc)
 print(directional)
+# Ending recognition: SI - SC is significant, with a negative estimate: Congruence benefit.
 
 #### 4. Descriptive statistics and plots --------------------------------------
 # Overall recognition (all old vs new trials)
-dprime_overall |>
+dprime_overall %>%
   summarise(across(c(hit_rate, fa_rate, dprime), list(mean = mean, sd = sd)))
 
 # Marginal means +- SD per factor level (subject means first)
 marginal <- function(factor) {
-  cond |>
-    group_by(subject, level = .data[[factor]]) |>
-    summarise(across(c(hit_rate, afc_acc), mean), .groups = "drop") |>
-    group_by(level) |>
+  cond %>%
+    group_by(subject, level = .data[[factor]])  %>%
+    summarise(across(c(hit_rate, afc_acc), mean), .groups = "drop")  %>%
+    group_by(level)  %>%
     summarise(across(c(hit_rate, afc_acc), list(mean = mean, sd = sd)))
 }
 print(marginal("schema"))
